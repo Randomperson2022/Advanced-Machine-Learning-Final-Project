@@ -1,0 +1,5 @@
+tmrl>=0.7.1
+numpy
+torch
+matplotlib
+tensorboard
