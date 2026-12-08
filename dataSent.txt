@@ -1,0 +1,194 @@
+# ---------------------------------------------------------------------------
+# EVERY FIELD DATA SENDER CAN RETURN
+#
+# Types: float, int, bool, str, vec3 = [x, y, z], vec2 = [x, y],
+#        mat4 = 4 columns of [x, y, z, w], int[] / uint[] = variable-length list.
+#
+# MESSAGE ENVELOPE (every line on the socket)
+#   type          str    "snapshot" | "ack" | "error" | "service_status"
+#   version       int    protocol version (1)
+#   t             int    plugin time in ms
+#   source        str    source id (snapshots / service_status)
+#   sourceLabel   str    human-readable source name (snapshots)
+#   seq           int    sample counter (snapshots)
+#   data          object source payload (below), ack data or service status
+#   command       str    command being acknowledged (ack)
+#   code, message str    error code and text (error, ack)
+#
+# ANY SOURCE, when it has no data
+#   available     bool   false
+#   reason        str    e.g. "no_viewing_player_state", "no_race_data",
+#                        "*_dependency_unavailable", "source_error"
+#   error         str    only when reason == "source_error"
+#
+# ---- vehicle_state  (VehicleState plugin) -------------------- frame keys ----
+#   available        bool   true when the car is being reported
+#   t                int    time the sample was taken (ms)
+#   spd              float  speed, length of worldVel (m/s)
+#   sspd             float  side speed (m/s); always 404 outside developer mode
+#   frontSpeed       float  forward speed (m/s)
+#   pos              vec3   world position
+#   worldVel         vec3   world velocity
+#   left, up, dir    vec3   car orientation unit vectors
+#   steer            float  steering input, -1 (left) .. 1 (right)
+#   throttle         float  gas pedal, 0 .. 1
+#   brake            float  brake pedal, 0 .. 1
+#   inputIsBraking   bool   brake input active
+#   finished         bool   local player cpCount >= cpsToFinish (needs MLFeed)
+#   accel            float  d(spd)/dt, computed by the plugin (m/s^2)
+#   jerk             float  d(accel)/dt (m/s^3)
+#   rpm              float  engine rpm
+#   reactorAC        vec3   reactor air control input
+#   groundDist       float  distance to the ground
+#   groundContact    bool   any wheel touching the ground
+#   reactorGnd       bool   reactor ground mode
+#   gear             int    current gear
+#   reactorT         float  reactor final timer
+#   lastTurbo        int    last turbo level   (lastTurboName: str)
+#   cruiseSpd        int    cruise control display speed
+#   vehType          int    vehicle type       (vehicleTypeName: str)
+#   FL, FR, RL, RR   object one per wheel (front/rear, left/right):
+#       steerAng / steerAngle         float  wheel steer angle
+#       rot / wheelRot                float  wheel rotation
+#       wheelRotSpeed                 float  wheel rotation speed
+#       damper / damperLen            float  suspension length
+#       slip / slipCoef               float  slip coefficient
+#       mat / groundContactMaterial   int    surface index -> SURFACE_MATERIALS
+#       dirt                          float  dirt on the wheel
+#       fall / fallingValue           int    falling state (falling: str name)
+#       breakNormedCoef               float  wheel break coefficient, normalised
+#       icing01                       float  ice on the tyre, 0 .. 1
+#       tireWear01                    float  tyre wear, 0 .. 1
+#   vehicleState     object the same data again, grouped (keys vehicleState.*):
+#       sampledAt                     int
+#       finished                      bool
+#       pose.position/left/up/dir     vec3
+#       pose.worldCarUp               vec3   car "up" in world space
+#       velocity.world                vec3
+#       velocity.speed / speedKph     float
+#       velocity.frontSpeed / frontSpeedKph, sideSpeed / sideSpeedKph  float
+#       velocity.acceleration, velocity.jerk                           float
+#       inputs.steer, inputs.gasPedal, inputs.brakePedal               float
+#       inputs.isBraking              bool
+#       inputs.vertical               float  vertical input
+#       contact.isGroundContact       bool
+#       contact.groundDist            float
+#       contact.isTopContact          bool   car roof touching something
+#       contact.isWheelsBurning       bool
+#       reactor.airControl            vec3
+#       reactor.isGroundMode          bool
+#       reactor.finalTimer            float
+#       reactor.boostLvl / boostType  str    (boostLvlValue / boostTypeValue: int)
+#       reactor.inputsX               bool
+#       engine.rpm                    float
+#       engine.curGear                int
+#       engine.lastTurboLevel         str    (lastTurboLevelValue: int)
+#       engine.cruiseDisplaySpeed     int
+#       engine.vehicleType            str    (vehicleTypeValue: int)
+#       engine.engineOn, engine.isTurbo  bool
+#       engine.turboTime              float
+#       engine.raceStartTime          int
+#       dynamics.bulletTimeNormed, simulationTimeCoef, airBrakeNormed,
+#                spoilerOpenNormed, wingsOpenNormed                    float
+#       dynamics.discontinuityCount   int    increments on teleports/respawns
+#       water.wetnessValue01          float  0 .. 1
+#       water.immersionCoef           float
+#       water.overDistNormed          float
+#       water.overSurfacePos          vec3
+#       wheels.frontLeft/frontRight/rearLeft/rearRight  object  same as FL..RR
+#
+# ---- player_cp_info  (MLHook + MLFeedRaceData) ------------ frame keys cp.* ----
+#   available        bool
+#   map              str    map uid
+#   gameTime         int    game time (ms)
+#   cpCount          int    checkpoints on the map
+#   cpsToFinish      int    checkpoints needed to finish (incl. laps)
+#   lapCount         int    laps
+#   spawnCount       int    spawn counter
+#   localPlayer      object the local player (cp.localPlayer.*):
+#       name, login, wsid             str
+#       loginMwId, nameMwId           object {value: int, name: str}
+#       summary                       str
+#       isLocalPlayer, isMVP, isSpawned, isFinished, playerIsRacing,
+#       eliminated, requestsSpectate  bool
+#       spawnStatus                   str    (spawnStatusValue: int)
+#       spawnIndex, spawnCount        int
+#       startTime                     int    race start (game time, ms)
+#       currentLap                    int
+#       updateNonce, firstSeen        int
+#       cpCount                       int    checkpoints passed this run
+#       cpTimes                       int[]  time at each checkpoint
+#       lastCpTime                    int
+#       finishTime                    int
+#       lastCpOrRespawnTime           int
+#       lastTheoreticalCpTime         int
+#       currentRaceTime               int    ms since start
+#       currentRaceTimeRaw            int
+#       theoreticalRaceTime           int    race time minus respawn losses
+#       bestTime                      int
+#       bestRaceTimes, bestLapTimes   uint[]
+#       nbRespawnsRequested           int
+#       lastRespawnCheckpoint         int
+#       lastRespawnRaceTime           int
+#       timeLostToRespawns            int
+#       timeLostToRespawnByCp         int[]
+#       nbRespawnsByCp                int[]
+#       respawnTimes                  int[]
+#       raceRank, raceRespawnRank, taRank  int
+#       roundPoints, points, teamNum  int
+#       latencyEstimate               float
+#       raceProgression               object {x, y, points, time: int}
+#       raceProgressionHistory        int[]
+#       royalTAHasFinished            bool
+#       royalTASegmentsFinished       int
+#       koState                       object {name: str, isAlive, isDNF: bool}
+#                                     (Knockout mode only)
+#   players          list   every player as above, plus order: int  (dropped)
+#   sortedPlayers    object race / raceRespawns / timeAttack lists      (dropped)
+#
+# ---- race_data  (MLHook + MLFeedRaceData) --------------- frame keys race.* ----
+#   available        bool
+#   map              str
+#   gameTime         int
+#   localPlayersName str
+#   localPlayersLoginIdValue  int
+#   cpCount, cpsToFinish      int
+#   lapCount         int    accurate lap count   (lapCountRaw: int)
+#   lapsNb           int    laps set by the map/server
+#   spawnCount       int
+#   updateNonce      int
+#   lastRecordTime   int
+#   rules            object gameTime, startTime, endTime, millisSinceStart,
+#                           timeElapsed, timeRemaining: int
+#   warmup           object active: bool, endTime: int
+#   playersLeft      object batchNumber: int, names: str[], loginIdValues: uint[]
+#   cotdQualification object localRaceTime, apiRaceTime, rank, joinTime: int,
+#                           stage: str (stageValue: int),
+#                           isSynchronizingRecord: bool, updateNonce: int
+#   localPlayer      object name, login, wsid, loginMwId, nameMwId,
+#                           cpCount, raceRank, raceRespawnRank, taRank
+#   players / sortedPlayers   lists of the same short player objects (dropped)
+#   playerCounts     object race, raceRespawns, timeAttack: int
+#
+# ---- camera  (Camera plugin; not subscribed in SOURCES) -----------------------
+#   available        bool
+#   camera           object isActive: bool, position: vec3,
+#                           location / nextLocation: {translation: vec3, matrix: mat4},
+#                           m_IsPickEnable, m_UseViewDependantRendering,
+#                           m_IsOverlay3d, clearColorEnable, m_UseZBuffer,
+#                           clearZBuffer, clampFovAuto, m_PickerAvailable: bool,
+#                           m_ViewportRatio: str (m_ViewportRatioValue: int),
+#                           clearColor: vec3, scissorRect, fovRect,
+#                           drawRect / scissor / fovRectBounds: {min, max: vec2},
+#                           nearZ, farZ, fov, clampFovX, clampFovY,
+#                           clampFovRatioXy, widthHeight, waterTop: float,
+#                           m_GroupIndex, m_IsInternal, waterIndex,
+#                           isJustAboveWater, isInsideWater: int
+#   projection       object cameraMatrix, viewMatrix, projectionMatrix,
+#                           viewProjectionMatrix, cameraPluginProjectionMatrix,
+#                           nextCameraMatrix: mat4,
+#                           displaySize, displayPos, displayProjectedSize: vec2,
+#                           drawRect: {min, max: vec2},
+#                           toScreenBehindWhenWGreaterThanZero: bool
+#   viewingVehicle   object worldPosition, screenPosition: vec3, behindCamera: bool
+# ---------------------------------------------------------------------------
