@@ -1,2 +1,4 @@
-from tmrl.networking import get_environment
-env = get_environment("trackmania2020")
+from tmrl import get_environment
+
+def make_env():
+    return get_environment()
