@@ -4,6 +4,8 @@ from torch.distributions import Normal
 
 
 class TrackmaniaAgent(nn.Module):
+    minimum_throttle = 0.5
+
     def __init__(self, observation_size: int, action_size: int):
         super().__init__()
 
@@ -27,10 +29,21 @@ class TrackmaniaAgent(nn.Module):
     def get_action(self, observation: torch.Tensor):
         distribution, value = self(observation)
         raw_action = distribution.sample()
-        action = torch.tanh(raw_action)
+        steering = torch.tanh(raw_action[..., 0])
+        throttle_fraction = torch.sigmoid(raw_action[..., 1])
+        throttle = self.minimum_throttle + (
+            1.0 - self.minimum_throttle
+        ) * throttle_fraction
+        action = torch.stack((steering, throttle), dim=-1)
 
         log_prob = distribution.log_prob(raw_action).sum(dim=-1)
-        log_prob -= torch.log(1 - action.square() + 1e-6).sum(dim=-1)
+        log_prob -= torch.log(1 - steering.square() + 1e-6)
+        log_prob -= torch.log(
+            (1.0 - self.minimum_throttle)
+            * throttle_fraction
+            * (1 - throttle_fraction)
+            + 1e-6
+        )
 
         return action, log_prob, value
 
@@ -40,10 +53,24 @@ class TrackmaniaAgent(nn.Module):
         actions: torch.Tensor,
     ):
         distribution, value = self(observation)
-        raw_actions = torch.atanh(actions.clamp(-1 + 1e-6, 1 - 1e-6))
+        steering = actions[..., 0]
+        throttle = actions[..., 1]
+        throttle_fraction = (
+            (throttle - self.minimum_throttle)
+            / (1.0 - self.minimum_throttle)
+        ).clamp(1e-6, 1 - 1e-6)
+        raw_steering = torch.atanh(steering.clamp(-1 + 1e-6, 1 - 1e-6))
+        raw_throttle = torch.logit(throttle_fraction)
+        raw_actions = torch.stack((raw_steering, raw_throttle), dim=-1)
 
         log_prob = distribution.log_prob(raw_actions).sum(dim=-1)
-        log_prob -= torch.log(1 - actions.square() + 1e-6).sum(dim=-1)
+        log_prob -= torch.log(1 - steering.square() + 1e-6)
+        log_prob -= torch.log(
+            (1.0 - self.minimum_throttle)
+            * throttle_fraction
+            * (1 - throttle_fraction)
+            + 1e-6
+        )
         entropy = distribution.entropy().sum(dim=-1)
 
         return log_prob, entropy, value

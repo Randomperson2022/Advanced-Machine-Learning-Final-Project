@@ -1,12 +1,249 @@
+import argparse
+import time
+from pathlib import Path, WindowsPath
+
+import numpy as np
+import torch
+
+from Agent import TrackmaniaAgent
 from Env import make_env
+from RolloutWorker import RolloutWorker
+
+
+def compute_gae(rollout, gamma, gae_lambda):
+    """Compute GAE advantages and value targets for one collected rollout."""
+    rewards = rollout["rewards"]
+    values = rollout["values"]
+    next_values = rollout["next_values"]
+    terminated = rollout["terminated"]
+    dones = rollout["dones"]
+
+    advantages = torch.zeros_like(rewards)
+    last_advantage = 0.0
+    for step in reversed(range(len(rewards))):
+        bootstrap_mask = 1.0 - terminated[step]
+        continuation_mask = 1.0 - dones[step]
+        delta = (
+            rewards[step]
+            + gamma * next_values[step] * bootstrap_mask
+            - values[step]
+        )
+        last_advantage = (
+            delta + gamma * gae_lambda * continuation_mask * last_advantage
+        )
+        advantages[step] = last_advantage
+
+    return advantages, advantages + values
+
+
+def train_update(
+    agent,
+    optimizer,
+    rollout,
+    *,
+    gamma,
+    gae_lambda,
+    clip_coefficient,
+    value_coefficient,
+    entropy_coefficient,
+    max_gradient_norm,
+    epochs,
+    minibatch_size,
+    device,
+):
+    advantages, returns = compute_gae(rollout, gamma, gae_lambda)
+    observations = rollout["observations"].to(device=device, dtype=torch.float32)
+    actions = rollout["actions"].to(device=device, dtype=torch.float32)
+    old_log_probabilities = rollout["log_probabilities"].to(device)
+    advantages = advantages.to(device)
+    returns = returns.to(device)
+    advantages = (advantages - advantages.mean()) / (
+        advantages.std(unbiased=False) + 1e-8
+    )
+
+    sample_count = observations.shape[0]
+    batch_size = min(minibatch_size, sample_count)
+    losses = []
+    agent.train()
+
+    for _ in range(epochs):
+        indices = torch.randperm(sample_count, device=device)
+        for start in range(0, sample_count, batch_size):
+            batch_indices = indices[start : start + batch_size]
+            new_log_probabilities, entropy, predicted_values = agent.evaluate_actions(
+                observations[batch_indices], actions[batch_indices]
+            )
+
+            log_ratio = new_log_probabilities - old_log_probabilities[batch_indices]
+            ratio = log_ratio.exp()
+            batch_advantages = advantages[batch_indices]
+            unclipped_objective = ratio * batch_advantages
+            clipped_objective = torch.clamp(
+                ratio,
+                1.0 - clip_coefficient,
+                1.0 + clip_coefficient,
+            ) * batch_advantages
+            policy_loss = -torch.minimum(
+                unclipped_objective, clipped_objective
+            ).mean()
+            value_loss = 0.5 * (
+                returns[batch_indices] - predicted_values
+            ).square().mean()
+            entropy_bonus = entropy.mean()
+            loss = (
+                policy_loss
+                + value_coefficient * value_loss
+                - entropy_coefficient * entropy_bonus
+            )
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(agent.parameters(), max_gradient_norm)
+            optimizer.step()
+
+            losses.append(
+                (
+                    float(policy_loss.detach().item()),
+                    float(value_loss.detach().item()),
+                    float(entropy_bonus.detach().item()),
+                )
+            )
+
+    mean_losses = np.asarray(losses, dtype=np.float64).mean(axis=0)
+    return {
+        "policy_loss": float(mean_losses[0]),
+        "value_loss": float(mean_losses[1]),
+        "entropy": float(mean_losses[2]),
+    }
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Train Trackmania with PPO.")
+    parser.add_argument("--updates", type=int, default=1000)
+    parser.add_argument("--rollout-steps", type=int, default=2048)
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--minibatch-size", type=int, default=64)
+    parser.add_argument("--learning-rate", type=float, default=3e-4)
+    parser.add_argument("--gamma", type=float, default=0.99)
+    parser.add_argument("--gae-lambda", type=float, default=0.95)
+    parser.add_argument("--clip-coefficient", type=float, default=0.2)
+    parser.add_argument("--value-coefficient", type=float, default=0.5)
+    parser.add_argument("--entropy-coefficient", type=float, default=0.01)
+    parser.add_argument("--max-gradient-norm", type=float, default=0.5)
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Start fresh instead of resuming an existing checkpoint.",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=Path(__file__).resolve().parent
+        / "checkpoints"
+        / "trackmania_ppo.pt",
+    )
+    return parser.parse_args()
 
 
 def main():
+    args = parse_args()
+    if args.updates <= 0 or args.rollout_steps <= 0 or args.epochs <= 0:
+        raise ValueError("updates, rollout-steps, and epochs must be positive")
+    if args.minibatch_size <= 0:
+        raise ValueError("minibatch-size must be positive")
+
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
     env = make_env()
     try:
-        observation, info = env.reset()
-        print("Observation space:", env.observation_space)
-        print("Action space:", env.action_space)
+        agent = TrackmaniaAgent(
+            observation_size=env.observation_space.shape[0],
+            action_size=env.action_space.shape[0],
+        ).to(device)
+        optimizer = torch.optim.Adam(agent.parameters(), lr=args.learning_rate)
+        worker = RolloutWorker(env, agent, device, seed=args.seed)
+        total_steps = 0
+        start_update = 1
+        args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
+
+        if args.checkpoint.exists() and not args.no_resume:
+            with torch.serialization.safe_globals([WindowsPath]):
+                checkpoint = torch.load(
+                    args.checkpoint,
+                    map_location=device,
+                    weights_only=True,
+                )
+            agent.load_state_dict(checkpoint["model_state_dict"])
+            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+            start_update = int(checkpoint["updates"]) + 1
+            total_steps = int(checkpoint["total_steps"])
+            print(
+                f"Resuming from update {start_update - 1} "
+                f"({total_steps} steps)"
+            )
+
+        for update in range(start_update, args.updates + 1):
+            start_time = time.monotonic()
+            rollout = worker.collect(args.rollout_steps)
+            losses = train_update(
+                agent,
+                optimizer,
+                rollout,
+                gamma=args.gamma,
+                gae_lambda=args.gae_lambda,
+                clip_coefficient=args.clip_coefficient,
+                value_coefficient=args.value_coefficient,
+                entropy_coefficient=args.entropy_coefficient,
+                max_gradient_norm=args.max_gradient_norm,
+                epochs=args.epochs,
+                minibatch_size=args.minibatch_size,
+                device=device,
+            )
+            total_steps += args.rollout_steps
+
+            completed_returns = rollout["episode_returns"]
+            mean_episode_return = (
+                float(np.mean(completed_returns))
+                if completed_returns
+                else float("nan")
+            )
+            elapsed = time.monotonic() - start_time
+            print(
+                f"update={update} steps={total_steps} "
+                f"reward={rollout['rewards'].mean().item():.3f} "
+                f"episode_return={mean_episode_return:.3f} "
+                f"policy_loss={losses['policy_loss']:.4f} "
+                f"value_loss={losses['value_loss']:.4f} "
+                f"entropy={losses['entropy']:.4f} "
+                f"steps_per_second={args.rollout_steps / elapsed:.1f}"
+            )
+
+            torch.save(
+                {
+                    "model_state_dict": agent.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "updates": update,
+                    "total_steps": total_steps,
+                    "args": {
+                        **vars(args),
+                        "checkpoint": str(args.checkpoint),
+                    },
+                },
+                args.checkpoint,
+            )
+            env.controller.respawn()
+            worker.observation, _ = env.reset()
+            worker.observation = np.asarray(
+                worker.observation, dtype=np.float32
+            )
+            worker.episode_return = 0.0
+
+        print(f"Saved checkpoint to {args.checkpoint}")
     finally:
         env.close()
 

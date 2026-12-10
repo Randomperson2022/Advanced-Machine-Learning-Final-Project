@@ -311,7 +311,7 @@ def main():
         client.get_new_frames()  # discard frames from before the run
         received = 0
         start = time.time()
-        while time.time() - start < 15.0:
+        while time.time() - start < 60.0:
             # Waits for a frame we haven't seen yet.
             latest = client.get_latest()
             received += len(client.get_new_frames())
