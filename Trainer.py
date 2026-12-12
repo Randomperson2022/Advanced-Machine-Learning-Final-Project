@@ -10,6 +10,50 @@ from Env import make_env
 from RolloutWorker import RolloutWorker
 
 
+POLICY_VERSION = 2
+
+
+def restore_checkpoint(checkpoint, agent, optimizer):
+    """Restore compatible weights and optimizer state from a saved PPO checkpoint."""
+    saved_state = checkpoint["model_state_dict"]
+    current_state = agent.state_dict()
+    input_weight_key = "shared.0.weight"
+    saved_input_weight = saved_state[input_weight_key]
+    current_input_weight = current_state[input_weight_key]
+    migrated_observation = saved_input_weight.shape != current_input_weight.shape
+
+    if migrated_observation:
+        if (
+            saved_input_weight.ndim != 2
+            or current_input_weight.ndim != 2
+            or saved_input_weight.shape[0] != current_input_weight.shape[0]
+            or saved_input_weight.shape[1] > current_input_weight.shape[1]
+        ):
+            agent.load_state_dict(saved_state)
+            return False
+
+        for key, value in saved_state.items():
+            if key != input_weight_key and current_state[key].shape != value.shape:
+                agent.load_state_dict(saved_state)
+                return False
+
+        migrated_weight = torch.zeros_like(current_input_weight)
+        migrated_weight[:, : saved_input_weight.shape[1]] = saved_input_weight
+        migrated_state = dict(saved_state)
+        migrated_state[input_weight_key] = migrated_weight
+        agent.load_state_dict(migrated_state)
+    else:
+        agent.load_state_dict(saved_state)
+
+    optimizer_is_compatible = (
+        not migrated_observation
+        and checkpoint.get("policy_version") == POLICY_VERSION
+    )
+    if optimizer_is_compatible:
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+    return optimizer_is_compatible
+
+
 def compute_gae(rollout, gamma, gae_lambda):
     """Compute GAE advantages and value targets for one collected rollout."""
     rewards = rollout["rewards"]
@@ -159,7 +203,7 @@ def main():
         torch.cuda.manual_seed_all(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    env = make_env()
+    env = make_env(forward_speed_reward_per_second=0.05)
     try:
         agent = TrackmaniaAgent(
             observation_size=env.observation_space.shape[0],
@@ -178,10 +222,14 @@ def main():
                     map_location=device,
                     weights_only=True,
                 )
-            agent.load_state_dict(checkpoint["model_state_dict"])
-            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+            optimizer_restored = restore_checkpoint(checkpoint, agent, optimizer)
             start_update = int(checkpoint["updates"]) + 1
             total_steps = int(checkpoint["total_steps"])
+            if not optimizer_restored:
+                print(
+                    "Checkpoint weights restored; optimizer state reset because "
+                    "the policy or observation format changed."
+                )
             print(
                 f"Resuming from update {start_update - 1} "
                 f"({total_steps} steps)"
@@ -206,6 +254,12 @@ def main():
             )
             total_steps += args.rollout_steps
 
+            interrupted_episode_return = (
+                worker.respawn_at_checkpoint_for_update()
+            )
+            if interrupted_episode_return is not None:
+                rollout["episode_returns"].append(interrupted_episode_return)
+
             completed_returns = rollout["episode_returns"]
             mean_episode_return = (
                 float(np.mean(completed_returns))
@@ -229,6 +283,7 @@ def main():
                     "optimizer_state_dict": optimizer.state_dict(),
                     "updates": update,
                     "total_steps": total_steps,
+                    "policy_version": POLICY_VERSION,
                     "args": {
                         **vars(args),
                         "checkpoint": str(args.checkpoint),
@@ -236,12 +291,6 @@ def main():
                 },
                 args.checkpoint,
             )
-            env.controller.respawn()
-            worker.observation, _ = env.reset()
-            worker.observation = np.asarray(
-                worker.observation, dtype=np.float32
-            )
-            worker.episode_return = 0.0
 
         print(f"Saved checkpoint to {args.checkpoint}")
     finally:

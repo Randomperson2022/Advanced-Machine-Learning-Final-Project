@@ -12,6 +12,7 @@ class RolloutWorker:
         self.seed = seed
         self.observation = None
         self.episode_return = 0.0
+        self._race_restarted_on_last_step = False
 
     def _value(self, observation):
         observation_tensor = torch.as_tensor(
@@ -76,8 +77,10 @@ class RolloutWorker:
                 self.episode_return = 0.0
                 self.observation, _ = self.env.reset()
                 self.observation = np.asarray(self.observation, dtype=np.float32)
+                self._race_restarted_on_last_step = True
             else:
                 self.observation = next_observation
+                self._race_restarted_on_last_step = False
 
         return {
             "observations": torch.as_tensor(np.asarray(observations)),
@@ -96,3 +99,16 @@ class RolloutWorker:
             ),
             "episode_returns": episode_returns,
         }
+
+    def respawn_at_checkpoint_for_update(self):
+        if self.observation is None:
+            raise RuntimeError("Collect a rollout before respawning")
+        if self._race_restarted_on_last_step:
+            self._race_restarted_on_last_step = False
+            return None
+
+        interrupted_episode_return = self.episode_return
+        self.observation, _ = self.env.respawn_at_checkpoint()
+        self.observation = np.asarray(self.observation, dtype=np.float32)
+        self.episode_return = 0.0
+        return interrupted_episode_return
