@@ -4,7 +4,7 @@ from torch.distributions import Normal
 
 
 class TrackmaniaAgent(nn.Module):
-    minimum_throttle = 0.5
+    minimum_throttle = 0.0
 
     def __init__(self, observation_size: int, action_size: int):
         super().__init__()
