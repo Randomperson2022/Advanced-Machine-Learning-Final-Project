@@ -19,10 +19,21 @@ class TrackmaniaEnv(gym.Env):
     third_reward_gate_x = 1080.0
     third_reward_gate_z_min = 1180.0
     third_reward_gate_z_max = 1220.0
+    kill_box_regions = (
+        (1209.0, 1209.0, 1200.0, 1350.0),
+        (1060.0, 1150.0, 1211.0, 1215.0),
+    )
     additional_reward_gates = (
         ((1043.0, 1234.0), (1027.0, 1220.0)),
-        ((1015.0, 1250.0), (990.0, 1250.0)),
-        ((1015.0, 1290.0), (990.0, 1290.0)),
+        ((1010.0, 1250.0), (990.0, 1250.0)),
+        ((1010.0, 1255.0), (990.0, 1255.0)),
+        ((1010.0, 1260.0), (990.0, 1260.0)),
+        ((1010.0, 1265.0), (990.0, 1265.0)),
+        ((1010.0, 1270.0), (990.0, 1270.0)),
+        ((1010.0, 1275.0), (990.0, 1275.0)),
+        ((1010.0, 1280.0), (990.0, 1280.0)),
+        ((1010.0, 1285.0), (990.0, 1285.0)),
+        ((1010.0, 1290.0), (990.0, 1290.0)),
         ((992.0, 1362.0), (1012.0, 1371.0)),
         ((960.0, 1402.0), (960.0, 1381.0)),
         ((908.0, 1402.0), (908.0, 1381.0)),
@@ -47,6 +58,7 @@ class TrackmaniaEnv(gym.Env):
         stuck_penalty_per_second=0.2,
         zero_speed_penalty_per_second=5.0,
         respawn_penalty=1.0,
+        manual_respawn_extra_penalty=4.0,
         finish_bonus=10.0,
         forward_speed_reward_per_second=0.0,
         forward_speed_reward_speed_cap=50.0,
@@ -80,6 +92,10 @@ class TrackmaniaEnv(gym.Env):
             raise ValueError("stuck_penalty_per_second must not be negative")
         if zero_speed_penalty_per_second < 0:
             raise ValueError("zero_speed_penalty_per_second must not be negative")
+        if manual_respawn_extra_penalty < 0:
+            raise ValueError(
+                "manual_respawn_extra_penalty must not be negative"
+            )
         if stuck_respawn_seconds <= stuck_grace_seconds:
             raise ValueError("stuck_respawn_seconds must exceed stuck_grace_seconds")
         if backward_respawn_seconds <= 0:
@@ -110,6 +126,7 @@ class TrackmaniaEnv(gym.Env):
         self.stuck_penalty_per_second = stuck_penalty_per_second
         self.zero_speed_penalty_per_second = zero_speed_penalty_per_second
         self.respawn_penalty = respawn_penalty
+        self.manual_respawn_extra_penalty = manual_respawn_extra_penalty
         self.finish_bonus = finish_bonus
         self.forward_speed_reward_per_second = forward_speed_reward_per_second
         self.forward_speed_reward_speed_cap = forward_speed_reward_speed_cap
@@ -270,6 +287,21 @@ class TrackmaniaEnv(gym.Env):
         cp_count = self._checkpoint_count(frame)
         respawns = self._respawn_count(frame)
         race_changed = self._sync_reward_gate_race(frame)
+        kill_box_triggered = (
+            not race_changed
+            and not manual_respawn_requested
+            and any(
+                self._enters_kill_box(
+                    self._previous_frame, frame, region
+                )
+                for region in self.kill_box_regions
+            )
+        )
+        if kill_box_triggered:
+            self.controller.respawn()
+            self._stationary_seconds = 0.0
+            self._backward_seconds = 0.0
+            self._restart_gate_attempt(frame)
         first_gate_crossed = (
             not race_changed
             and not self._reward_gate_claimed
@@ -329,7 +361,7 @@ class TrackmaniaEnv(gym.Env):
                 + self.wall_penalty_per_meter_per_second * speed_drop
             )
             self._wall_cooldown = self.wall_cooldown_seconds
-            if self.respawn_on_wall:
+            if self.respawn_on_wall and not kill_box_triggered:
                 self.controller.respawn()
                 self._stationary_seconds = 0.0
                 self._backward_seconds = 0.0
@@ -371,6 +403,7 @@ class TrackmaniaEnv(gym.Env):
         backward_seconds = self._backward_seconds
         auto_respawned = (
             not finished
+            and not kill_box_triggered
             and (
                 stuck_seconds >= self.stuck_respawn_seconds
                 or backward_seconds >= self.backward_respawn_seconds
@@ -387,6 +420,7 @@ class TrackmaniaEnv(gym.Env):
 
         initial_gate_timeout_respawned = (
             not first_gate_crossed
+            and not kill_box_triggered
             and not wall_collision
             and not auto_respawned
             and self._initial_gate_timeout_due(frame)
@@ -406,6 +440,14 @@ class TrackmaniaEnv(gym.Env):
         # Reward progress and forward speed; penalize time, reverse motion, and respawns.
         checkpoints_gained = max(0, cp_count - self._previous_cp_count)
         respawns_added = max(0, respawns - self._previous_respawns)
+        manual_respawn_penalty = (
+            self.manual_respawn_extra_penalty
+            if manual_respawn_requested
+            else 0.0
+        )
+        kill_box_penalty = (
+            self.manual_respawn_extra_penalty if kill_box_triggered else 0.0
+        )
         checkpoint_speed_bonus = 0.0
         checkpoint_times = frame.get("lists", {}).get(
             "cp.localPlayer.cpTimes", []
@@ -469,6 +511,8 @@ class TrackmaniaEnv(gym.Env):
             - stuck_penalty
             - zero_speed_penalty
             - self.respawn_penalty * respawns_added
+            - manual_respawn_penalty
+            - kill_box_penalty
             - wall_impact_penalty
         )
 
@@ -519,6 +563,9 @@ class TrackmaniaEnv(gym.Env):
             "respawns": respawns,
             "respawns_added": respawns_added,
             "manual_respawn_requested": manual_respawn_requested,
+            "manual_respawn_penalty": manual_respawn_penalty,
+            "kill_box_triggered": kill_box_triggered,
+            "kill_box_penalty": kill_box_penalty,
             "initial_gate_timeout_respawned": initial_gate_timeout_respawned,
             "forward_speed": forward_speed,
             "forward_speed_reward": forward_speed_reward,
@@ -759,6 +806,42 @@ class TrackmaniaEnv(gym.Env):
             0.0 <= movement_fraction <= 1.0
             and 0.0 <= gate_fraction <= 1.0
         )
+
+    @staticmethod
+    def _enters_kill_box(previous_frame, frame, region):
+        x_min, x_max, z_min, z_max = region
+        previous_x = float(previous_frame.get("pos.x", 0.0))
+        previous_z = float(previous_frame.get("pos.z", 0.0))
+        current_x = float(frame.get("pos.x", 0.0))
+        current_z = float(frame.get("pos.z", 0.0))
+
+        if (
+            x_min <= previous_x <= x_max
+            and z_min <= previous_z <= z_max
+        ):
+            return False
+
+        delta_x = current_x - previous_x
+        delta_z = current_z - previous_z
+        entry_fraction = 0.0
+        exit_fraction = 1.0
+        for origin, delta, lower, upper in (
+            (previous_x, delta_x, x_min, x_max),
+            (previous_z, delta_z, z_min, z_max),
+        ):
+            if delta == 0.0:
+                if origin < lower or origin > upper:
+                    return False
+                continue
+
+            first = (lower - origin) / delta
+            second = (upper - origin) / delta
+            entry_fraction = max(entry_fraction, min(first, second))
+            exit_fraction = min(exit_fraction, max(first, second))
+            if entry_fraction > exit_fraction:
+                return False
+
+        return exit_fraction >= 0.0 and entry_fraction <= 1.0
 
     @classmethod
     def _crosses_reward_gate_at_z(cls, previous_frame, frame, gate_z):

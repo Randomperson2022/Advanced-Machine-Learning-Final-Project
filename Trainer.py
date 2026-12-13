@@ -203,7 +203,7 @@ def main():
         torch.cuda.manual_seed_all(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    env = make_env(forward_speed_reward_per_second=0.05)
+    env = make_env(forward_speed_reward_per_second=0.15)
     try:
         agent = TrackmaniaAgent(
             observation_size=env.observation_space.shape[0],

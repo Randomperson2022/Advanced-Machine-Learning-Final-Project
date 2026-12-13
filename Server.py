@@ -23,6 +23,19 @@ HOST = "127.0.0.1"
 PORT = 28765
 SOURCES = ["vehicle_state", "player_cp_info", "race_data"]
 
+relevant_data = [
+    "spd", "frontSpeed", "worldVel", "dir", "left", "right", "steer",
+    "throttle", "brake", "gear", "rpm",
+    "groundContact", "groundDist", "vehicleState.contact.isTopContact",
+    "FL.slip", "FR.slip", "RL.slip", "RR.slip",
+    "FL.mat", "FR.mat", "RL.mat", "RR.mat",
+    "pos", "cp.localPlayer.cpCount", "cp.localPlayer.currentRaceTime",
+    "finished", "cp.localPlayer.finishTime",
+    "available", "cp.localPlayer.isFinished",
+    "vehicleState.dynamics.discontinuityCount",
+    "cp.localPlayer.startTime", "cp.localPlayer.isSpawned",
+    "spawnCount", "cp.cpsToFinish",
+]
 # Data Sender's defaults only broadcast every 100 ms and cap messages at 120/s,
 # which silently drops most frames. These commands make it send every frame.
 # They change the plugin's saved settings, so they persist across restarts.
