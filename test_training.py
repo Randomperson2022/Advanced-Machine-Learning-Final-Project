@@ -132,6 +132,40 @@ class TrainingTests(unittest.TestCase):
                     )
                 )
 
+    def test_new_additional_reward_gates_match_coordinates_and_cross(self):
+        expected_gates = (
+            ((839.0, 1434.0), (820.0, 1420.0)),
+            ((851.0, 1593.0), (831.0, 1605.0)),
+            ((828.0, 1727.0), (846.0, 1742.0)),
+            ((601.0, 1720.0), (620.0, 1732.0)),
+            ((604.0, 1630.0), (581.0, 1623.0)),
+            ((631.0, 1583.0), (610.0, 1586.0)),
+            ((698.0, 1508.0), (670.0, 1504.0)),
+        )
+        self.assertEqual(TrackmaniaEnv.additional_reward_gates[-7:], expected_gates)
+
+        for gate in expected_gates:
+            with self.subTest(gate=gate):
+                start = np.asarray(gate[0], dtype=np.float64)
+                end = np.asarray(gate[1], dtype=np.float64)
+                midpoint = (start + end) / 2.0
+                normal = np.array((end[1] - start[1], start[0] - end[0]))
+                normal /= np.linalg.norm(normal)
+                previous = {
+                    "pos.x": midpoint[0] - normal[0],
+                    "pos.z": midpoint[1] - normal[1],
+                }
+                current = {
+                    "pos.x": midpoint[0] + normal[0],
+                    "pos.z": midpoint[1] + normal[1],
+                }
+
+                self.assertTrue(
+                    TrackmaniaEnv._crosses_reward_gate_segment(
+                        previous, current, gate
+                    )
+                )
+
     def test_reward_gate_distance_uses_nearest_point_on_gate(self):
         distance = TrackmaniaEnv._distance_to_reward_gate(
             {"pos.x": 1200.0, "pos.z": 1340.0}
@@ -502,6 +536,29 @@ class TrainingTests(unittest.TestCase):
             )
         )
 
+    def test_third_kill_box_covers_requested_x_and_z_ranges(self):
+        kill_box = TrackmaniaEnv.kill_box_regions[2]
+        previous = {"pos.x": 1184.0, "pos.z": 1300.0}
+        current = {"pos.x": 1186.0, "pos.z": 1300.0}
+        outside_previous = {"pos.x": 1184.0, "pos.z": 1351.0}
+        outside_current = {"pos.x": 1186.0, "pos.z": 1351.0}
+        outside_x_previous = {"pos.x": 1183.0, "pos.z": 1300.0}
+        outside_x_current = {"pos.x": 1184.0, "pos.z": 1300.0}
+
+        self.assertTrue(
+            TrackmaniaEnv._enters_kill_box(previous, current, kill_box)
+        )
+        self.assertFalse(
+            TrackmaniaEnv._enters_kill_box(
+                outside_previous, outside_current, kill_box
+            )
+        )
+        self.assertFalse(
+            TrackmaniaEnv._enters_kill_box(
+                outside_x_previous, outside_x_current, kill_box
+            )
+        )
+
     def test_zero_speed_penalty_waits_for_stuck_grace_period(self):
         with patch("Env.TelemetryClient"), patch("Env.VirtualController"):
             env = TrackmaniaEnv()
@@ -544,7 +601,7 @@ class TrainingTests(unittest.TestCase):
         with patch("Env.TelemetryClient"), patch("Env.VirtualController"):
             env = TrackmaniaEnv()
 
-        self.assertEqual(env.observation_space.shape, (19,))
+        self.assertEqual(env.observation_space.shape, (21,))
 
     def test_observation_includes_position_relative_to_reset(self):
         frame = {"pos.x": 1400.0, "pos.y": 25.0, "pos.z": -250.0}
@@ -552,8 +609,59 @@ class TrainingTests(unittest.TestCase):
 
         observation = TrackmaniaEnv._observation(frame, origin)
 
-        self.assertEqual(observation.shape, (19,))
+        self.assertEqual(observation.shape, (21,))
         np.testing.assert_allclose(observation[16:19], [0.4, 0.025, -0.25])
+        np.testing.assert_allclose(observation[19:21], [0.0, 0.0])
+
+    def test_target_offset_points_to_nearest_unclaimed_gate(self):
+        with patch("Env.TelemetryClient"), patch("Env.VirtualController"):
+            env = TrackmaniaEnv()
+
+        frame = {"pos.x": 1200.0, "pos.z": 1200.0}
+        np.testing.assert_allclose(
+            env._reward_gate_target_offset(frame), [0.0, 0.065]
+        )
+
+        env._second_reward_gate_claimed = True
+        np.testing.assert_allclose(
+            env._reward_gate_target_offset(frame), [-0.12, 0.0]
+        )
+
+    def test_step_rewards_progress_toward_nearest_unclaimed_gate(self):
+        previous_frame = {
+            "pos.x": 1200.0,
+            "pos.y": 0.0,
+            "pos.z": 1200.0,
+            "spd": 10.0,
+            "worldVel.z": 10.0,
+            "dir.z": 1.0,
+            "cp.localPlayer.startTime": 1.0,
+            "cp.localPlayer.currentRaceTime": 0.0,
+        }
+        current_frame = {
+            **previous_frame,
+            "pos.z": 1210.0,
+            "cp.localPlayer.currentRaceTime": 100.0,
+        }
+        with patch("Env.TelemetryClient") as telemetry_client, patch(
+            "Env.VirtualController"
+        ), patch("Env.TrackmaniaEnv._manual_respawn_key_is_down", return_value=False), patch(
+            "Env.time.sleep"
+        ):
+            env = TrackmaniaEnv(step_seconds=0.001)
+            telemetry_client.return_value.get_latest.return_value = current_frame
+            env._previous_frame = previous_frame
+            env._episode_start = time.monotonic()
+            env._position_origin = np.zeros(3, dtype=np.float32)
+            env._gate_race_start_time = 1.0
+            env._gate_attempt_start_time_ms = 0.0
+
+            _, reward, _, _, info = env.step(
+                np.array([0.0, 1.0], dtype=np.float32)
+            )
+
+        self.assertAlmostEqual(info["reward_gate_progress"], 0.2, places=5)
+        self.assertGreater(reward, 0.0)
 
     def test_reset_uses_b_respawn_after_episode_end(self):
         frame = {
@@ -577,7 +685,7 @@ class TrainingTests(unittest.TestCase):
 
             self.assertEqual(env._episode_race_start_time, 20.0)
             self.assertFalse(env._episode_ended)
-            self.assertEqual(observation.shape, (19,))
+            self.assertEqual(observation.shape, (21,))
             controller.return_value.respawn.assert_called_once_with()
 
     def test_checkpoint_respawn_updates_respawn_baseline_without_penalty(self):
@@ -698,19 +806,19 @@ class TrainingTests(unittest.TestCase):
         self.assertLessEqual(reward, 0.0)
 
     def test_policy_can_choose_zero_throttle(self):
-        agent = TrackmaniaAgent(observation_size=19, action_size=2)
+        agent = TrackmaniaAgent(observation_size=21, action_size=2)
         with torch.no_grad():
             agent.policy_mean.weight.zero_()
             agent.policy_mean.bias[:] = torch.tensor([0.0, -20.0])
             agent.log_std.fill_(-20.0)
 
-        action, _, _ = agent.get_action(torch.zeros((1, 19)))
+        action, _, _ = agent.get_action(torch.zeros((1, 21)))
 
         self.assertLess(float(action[0, 1]), 0.01)
 
     def test_legacy_checkpoint_migrates_observation_weights(self):
         legacy_agent = TrackmaniaAgent(observation_size=16, action_size=2)
-        agent = TrackmaniaAgent(observation_size=19, action_size=2)
+        agent = TrackmaniaAgent(observation_size=21, action_size=2)
         optimizer = torch.optim.Adam(agent.parameters())
         legacy_weight = legacy_agent.shared[0].weight.detach().clone()
         checkpoint = {
