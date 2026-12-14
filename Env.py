@@ -22,6 +22,7 @@ class TrackmaniaEnv(gym.Env):
     kill_box_regions = (
         (1209.0, 1209.0, 1200.0, 1350.0),
         (1060.0, 1150.0, 1211.0, 1215.0),
+        (1185.0, 1190.0, 1260.0, 1350.0),
     )
     additional_reward_gates = (
         ((1043.0, 1234.0), (1027.0, 1220.0)),
@@ -37,6 +38,13 @@ class TrackmaniaEnv(gym.Env):
         ((992.0, 1362.0), (1012.0, 1371.0)),
         ((960.0, 1402.0), (960.0, 1381.0)),
         ((908.0, 1402.0), (908.0, 1381.0)),
+        ((839.0, 1434.0), (820.0, 1420.0)),
+        ((851.0, 1593.0), (831.0, 1605.0)),
+        ((828.0, 1727.0), (846.0, 1742.0)),
+        ((601.0, 1720.0), (620.0, 1732.0)),
+        ((604.0, 1630.0), (581.0, 1623.0)),
+        ((631.0, 1583.0), (610.0, 1586.0)),
+        ((698.0, 1508.0), (670.0, 1504.0)),
     )
     reward_gate_value = 0.5
     manual_respawn_virtual_key = 0x77
@@ -79,6 +87,7 @@ class TrackmaniaEnv(gym.Env):
         grind_min_acceleration=2.0,
         grind_grace_seconds=0.5,
         grind_penalty_per_second=1.0,
+        reward_gate_progress_per_meter=0.02,
     ):
         super().__init__()
 
@@ -147,19 +156,7 @@ class TrackmaniaEnv(gym.Env):
         self.reward_gate_early_bonus = reward_gate_early_bonus
         self.reward_gate_early_window_seconds = reward_gate_early_window_seconds
         self.initial_gate_timeout_seconds = initial_gate_timeout_seconds
-        self.gate_progress_timeout_seconds = gate_progress_timeout_seconds
-        self.grind_speed_threshold = grind_speed_threshold
-        self.grind_throttle_threshold = grind_throttle_threshold
-        self.grind_min_acceleration = grind_min_acceleration
-        self.grind_grace_seconds = grind_grace_seconds
-        self.grind_penalty_per_second = grind_penalty_per_second
-
-        if gate_progress_timeout_seconds <= 0:
-            raise ValueError("gate_progress_timeout_seconds must be greater than zero")
-        if grind_speed_threshold < 0 or grind_grace_seconds < 0:
-            raise ValueError("grind speed threshold and grace period must not be negative")
-        if grind_penalty_per_second < 0:
-            raise ValueError("grind_penalty_per_second must not be negative")
+        self.reward_gate_progress_per_meter = reward_gate_progress_per_meter
 
         if checkpoint_speed_bonus < 0:
             raise ValueError("checkpoint_speed_bonus must not be negative")
@@ -175,6 +172,8 @@ class TrackmaniaEnv(gym.Env):
             raise ValueError(
                 "initial_gate_timeout_seconds must be greater than zero"
             )
+        if reward_gate_progress_per_meter < 0:
+            raise ValueError("reward_gate_progress_per_meter must not be negative")
 
         # Action: steering in [-1, 1], forward throttle in [0, 1].
         self.action_space = spaces.Box(
@@ -187,7 +186,7 @@ class TrackmaniaEnv(gym.Env):
         self.observation_space = spaces.Box(
             low=-1.0,
             high=1.0,
-            shape=(19,),
+            shape=(21,),
             dtype=np.float32,
         )
 
@@ -249,7 +248,11 @@ class TrackmaniaEnv(gym.Env):
         self._wall_cooldown = 0.0
         self._position_origin = self._position(frame)
 
-        observation = self._observation(frame, self._position_origin)
+        observation = self._observation(
+            frame,
+            self._position_origin,
+            self._reward_gate_target_offset(frame),
+        )
         info = {
             "checkpoint_count": self._previous_cp_count,
             "respawns": self._previous_respawns,
@@ -281,6 +284,9 @@ class TrackmaniaEnv(gym.Env):
 
         steer = float(action[0])
         gas = float(action[1])
+        progress_gate = self._nearest_unclaimed_reward_gate(
+            self._previous_frame
+        )
 
         manual_respawn_requested = self._manual_respawn_requested(
             self._manual_respawn_key_is_down()
@@ -307,6 +313,7 @@ class TrackmaniaEnv(gym.Env):
 
         cp_count = self._checkpoint_count(frame)
         respawns = self._respawn_count(frame)
+        respawns_added = max(0, respawns - self._previous_respawns)
         race_changed = self._sync_reward_gate_race(frame)
         kill_box_triggered = (
             not race_changed
@@ -473,9 +480,29 @@ class TrackmaniaEnv(gym.Env):
             self._backward_seconds = 0.0
             self._restart_gate_attempt(frame)
 
+        reward_gate_progress = 0.0
+        if (
+            progress_gate is not None
+            and not race_changed
+            and not wall_collision
+            and respawns_added == 0
+            and not manual_respawn_requested
+            and not kill_box_triggered
+            and not auto_respawned
+            and not initial_gate_timeout_respawned
+        ):
+            previous_distance = self._distance_to_gate_segment(
+                self._previous_frame, progress_gate[1]
+            )
+            current_distance = self._distance_to_gate_segment(
+                frame, progress_gate[1]
+            )
+            reward_gate_progress = self.reward_gate_progress_per_meter * (
+                previous_distance - current_distance
+            )
+
         # Reward progress and forward speed; penalize time, reverse motion, and respawns.
         checkpoints_gained = max(0, cp_count - self._previous_cp_count)
-        respawns_added = max(0, respawns - self._previous_respawns)
         manual_respawn_penalty = (
             self.manual_respawn_extra_penalty
             if manual_respawn_requested
@@ -547,6 +574,7 @@ class TrackmaniaEnv(gym.Env):
         reward = (
             float(checkpoints_gained)
             + reward_gate_bonus
+            + reward_gate_progress
             + forward_speed_reward
             - self.time_penalty_per_second * elapsed
             - backward_penalty
@@ -624,12 +652,17 @@ class TrackmaniaEnv(gym.Env):
             "wall_speed_drop": speed_drop,
             "wall_impact_penalty": wall_impact_penalty,
             "reward_gate_bonus": reward_gate_bonus,
+            "reward_gate_progress": reward_gate_progress,
             "reward_gate_time_bonus": reward_gate_time_bonus,
             "finished": finished,
         }
 
         return (
-            self._observation(frame, self._position_origin),
+            self._observation(
+                frame,
+                self._position_origin,
+                self._reward_gate_target_offset(frame),
+            ),
             float(reward),
             terminated,
             truncated,
@@ -707,6 +740,93 @@ class TrackmaniaEnv(gym.Env):
         z = float(z)
         nearest_x = float(np.clip(x, cls.reward_gate_x_min, cls.reward_gate_x_max))
         return float(np.hypot(x - nearest_x, z - cls.reward_gate_z))
+
+    def _reward_gate_segments(self):
+        return (
+            (
+                (self.reward_gate_x_min, self.reward_gate_z),
+                (self.reward_gate_x_max, self.reward_gate_z),
+            ),
+            (
+                (self.reward_gate_x_min, self.second_reward_gate_z),
+                (self.reward_gate_x_max, self.second_reward_gate_z),
+            ),
+            (
+                (self.third_reward_gate_x, self.third_reward_gate_z_min),
+                (self.third_reward_gate_x, self.third_reward_gate_z_max),
+            ),
+            *self.additional_reward_gates,
+        )
+
+    def _reward_gate_claims(self):
+        return (
+            self._reward_gate_claimed,
+            self._second_reward_gate_claimed,
+            self._third_reward_gate_claimed,
+            *self._additional_reward_gates_claimed,
+        )
+
+    def _nearest_unclaimed_reward_gate(self, frame):
+        if frame.get("pos.x") is None or frame.get("pos.z") is None:
+            return None
+
+        gates = self._reward_gate_segments()
+        claims = self._reward_gate_claims()
+        unclaimed = (
+            (index, gate)
+            for index, (gate, claimed) in enumerate(zip(gates, claims))
+            if not claimed
+        )
+        return min(
+            unclaimed,
+            key=lambda item: self._distance_to_gate_segment(frame, item[1]),
+            default=None,
+        )
+
+    @staticmethod
+    def _closest_point_on_gate(frame, gate):
+        x = frame.get("pos.x")
+        z = frame.get("pos.z")
+        if x is None or z is None:
+            return None
+
+        start = np.asarray(gate[0], dtype=np.float64)
+        end = np.asarray(gate[1], dtype=np.float64)
+        position = np.asarray((x, z), dtype=np.float64)
+        segment = end - start
+        segment_length_squared = float(np.dot(segment, segment))
+        if segment_length_squared == 0.0:
+            return start
+        fraction = np.clip(
+            np.dot(position - start, segment) / segment_length_squared,
+            0.0,
+            1.0,
+        )
+        return start + fraction * segment
+
+    @classmethod
+    def _distance_to_gate_segment(cls, frame, gate):
+        closest_point = cls._closest_point_on_gate(frame, gate)
+        if closest_point is None:
+            return 0.0
+        position = np.asarray(
+            (float(frame["pos.x"]), float(frame["pos.z"])),
+            dtype=np.float64,
+        )
+        return float(np.linalg.norm(position - closest_point))
+
+    def _reward_gate_target_offset(self, frame):
+        target = self._nearest_unclaimed_reward_gate(frame)
+        if target is None:
+            return (0.0, 0.0)
+        closest_point = self._closest_point_on_gate(frame, target[1])
+        if closest_point is None:
+            return (0.0, 0.0)
+        position = np.asarray(
+            (float(frame["pos.x"]), float(frame["pos.z"])),
+            dtype=np.float64,
+        )
+        return tuple(np.clip((closest_point - position) / 1000.0, -1.0, 1.0))
 
     def _report_reward_gate_status(self, reason, current_distance):
         closest_distance = self._gate_attempt_closest_distance
@@ -970,7 +1090,7 @@ class TrackmaniaEnv(gym.Env):
         return self.zero_speed_penalty_per_second * penalized_seconds
 
     @staticmethod
-    def _observation(frame, position_origin=None):
+    def _observation(frame, position_origin=None, target_offset=(0.0, 0.0)):
         cp_count = frame.get("cp.localPlayer.cpCount", 0.0)
         cps_to_finish = max(
             frame.get("cp.cpsToFinish", frame.get("race.cpsToFinish", 1.0)),
@@ -1004,6 +1124,7 @@ class TrackmaniaEnv(gym.Env):
                 frame.get("cp.localPlayer.currentRaceTime", 0.0) / 300_000.0,
                 frame.get("cp.localPlayer.nbRespawnsRequested", 0.0) / 10.0,
                 *relative_position,
+                *target_offset,
             ],
             dtype=np.float32,
         )
