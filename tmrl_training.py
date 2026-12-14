@@ -366,8 +366,10 @@ def parse_args(argv=None):
     run.add_argument("--port", type=int, default=cfg.PORT)
 
     env = parser.add_argument_group("environment / worker")
-    env.add_argument("--forward-speed-reward", type=float, default=0.15,
-                     help="Env forward_speed_reward_per_second (Trainer.py uses 0.15)")
+    env.add_argument("--forward-speed-reward", type=float, default=1.0,
+                     help="Env forward_speed_reward_per_second at the speed cap; "
+                          "1.0 makes a crash cost ~2-3 s of full-speed driving "
+                          "(Trainer.py still uses 0.15)")
     env.add_argument("--step-seconds", type=float, default=0.05)
     env.add_argument("--max-episode-steps", type=int, default=6000,
                      help="worker truncates episodes longer than this")

@@ -73,6 +73,12 @@ class TrackmaniaEnv(gym.Env):
         reward_gate_early_bonus=0.5,
         reward_gate_early_window_seconds=60.0,
         initial_gate_timeout_seconds=15.0,
+        gate_progress_timeout_seconds=10.0,
+        grind_speed_threshold=10.0,
+        grind_throttle_threshold=0.5,
+        grind_min_acceleration=2.0,
+        grind_grace_seconds=0.5,
+        grind_penalty_per_second=1.0,
     ):
         super().__init__()
 
@@ -141,6 +147,19 @@ class TrackmaniaEnv(gym.Env):
         self.reward_gate_early_bonus = reward_gate_early_bonus
         self.reward_gate_early_window_seconds = reward_gate_early_window_seconds
         self.initial_gate_timeout_seconds = initial_gate_timeout_seconds
+        self.gate_progress_timeout_seconds = gate_progress_timeout_seconds
+        self.grind_speed_threshold = grind_speed_threshold
+        self.grind_throttle_threshold = grind_throttle_threshold
+        self.grind_min_acceleration = grind_min_acceleration
+        self.grind_grace_seconds = grind_grace_seconds
+        self.grind_penalty_per_second = grind_penalty_per_second
+
+        if gate_progress_timeout_seconds <= 0:
+            raise ValueError("gate_progress_timeout_seconds must be greater than zero")
+        if grind_speed_threshold < 0 or grind_grace_seconds < 0:
+            raise ValueError("grind speed threshold and grace period must not be negative")
+        if grind_penalty_per_second < 0:
+            raise ValueError("grind_penalty_per_second must not be negative")
 
         if checkpoint_speed_bonus < 0:
             raise ValueError("checkpoint_speed_bonus must not be negative")
@@ -183,6 +202,7 @@ class TrackmaniaEnv(gym.Env):
         self._previous_respawns = 0
         self._stationary_seconds = 0.0
         self._backward_seconds = 0.0
+        self._grind_seconds = 0.0
         self._wall_cooldown = 0.0
         self._position_origin = None
         self._reward_gate_claimed = False
@@ -225,6 +245,7 @@ class TrackmaniaEnv(gym.Env):
         self._episode_start = time.monotonic()
         self._stationary_seconds = 0.0
         self._backward_seconds = 0.0
+        self._grind_seconds = 0.0
         self._wall_cooldown = 0.0
         self._position_origin = self._position(frame)
 
@@ -399,6 +420,9 @@ class TrackmaniaEnv(gym.Env):
             finished,
             previous_stationary_seconds,
         )
+        grind_penalty = self._grind_penalty(
+            gas, self._previous_frame, frame, elapsed, finished
+        )
         stuck_seconds = self._stationary_seconds
         backward_seconds = self._backward_seconds
         auto_respawned = (
@@ -418,8 +442,15 @@ class TrackmaniaEnv(gym.Env):
             self._backward_seconds = 0.0
             self._restart_gate_attempt(frame)
 
+        any_gate_crossed = (
+            first_gate_crossed
+            or second_gate_crossed
+            or third_gate_crossed
+            or any(additional_gates_crossed)
+        )
         initial_gate_timeout_respawned = (
-            not first_gate_crossed
+            not any_gate_crossed
+            and cp_count <= self._previous_cp_count
             and not kill_box_triggered
             and not wall_collision
             and not auto_respawned
@@ -432,6 +463,11 @@ class TrackmaniaEnv(gym.Env):
                     checkpoint_distance,
                 )
                 checkpoint_status_reported = True
+            elif self._reward_gate_claimed:
+                print(
+                    "No new reward gate within "
+                    f"{self.gate_progress_timeout_seconds:.0f}s; respawning."
+                )
             self.controller.respawn()
             self._stationary_seconds = 0.0
             self._backward_seconds = 0.0
@@ -502,6 +538,12 @@ class TrackmaniaEnv(gym.Env):
         if checkpoints_gained:
             print(f"TrackMania checkpoint crossed (count: {cp_count}).")
 
+        if reward_gate_bonus or checkpoints_gained:
+            # Progress made: restart the no-progress timeout from now.
+            race_time_ms = frame.get("cp.localPlayer.currentRaceTime")
+            if race_time_ms is not None:
+                self._gate_attempt_start_time_ms = float(race_time_ms)
+
         reward = (
             float(checkpoints_gained)
             + reward_gate_bonus
@@ -510,6 +552,7 @@ class TrackmaniaEnv(gym.Env):
             - backward_penalty
             - stuck_penalty
             - zero_speed_penalty
+            - grind_penalty
             - self.respawn_penalty * respawns_added
             - manual_respawn_penalty
             - kill_box_penalty
@@ -574,6 +617,8 @@ class TrackmaniaEnv(gym.Env):
             "stuck_seconds": stuck_seconds,
             "stuck_penalty": stuck_penalty,
             "zero_speed_penalty": zero_speed_penalty,
+            "grind_seconds": self._grind_seconds,
+            "grind_penalty": grind_penalty,
             "auto_respawned": auto_respawned,
             "wall_collision": wall_collision,
             "wall_speed_drop": speed_drop,
@@ -645,6 +690,7 @@ class TrackmaniaEnv(gym.Env):
         return False
 
     def _restart_gate_attempt(self, frame):
+        self._grind_seconds = 0.0
         race_time_ms = frame.get("cp.localPlayer.currentRaceTime")
         if race_time_ms is not None:
             self._gate_attempt_start_time_ms = float(race_time_ms)
@@ -703,14 +749,50 @@ class TrackmaniaEnv(gym.Env):
                 continue
         return frame
 
+    def _all_reward_gates_claimed(self):
+        return (
+            self._reward_gate_claimed
+            and self._second_reward_gate_claimed
+            and self._third_reward_gate_claimed
+            and all(self._additional_reward_gates_claimed)
+        )
+
     def _initial_gate_timeout_due(self, frame):
-        if self._reward_gate_claimed or self._gate_attempt_start_time_ms is None:
+        """True when too much race time passed without reaching a new gate.
+
+        Before the first gate this uses initial_gate_timeout_seconds; after it,
+        gate_progress_timeout_seconds since the last gate/checkpoint/respawn.
+        """
+        if self._gate_attempt_start_time_ms is None:
             return False
+        if not self._reward_gate_claimed:
+            timeout_seconds = self.initial_gate_timeout_seconds
+        elif self._all_reward_gates_claimed():
+            return False
+        else:
+            timeout_seconds = self.gate_progress_timeout_seconds
         race_time_ms = frame.get("cp.localPlayer.currentRaceTime")
         if race_time_ms is None:
             return False
         elapsed_ms = float(race_time_ms) - self._gate_attempt_start_time_ms
-        return elapsed_ms >= self.initial_gate_timeout_seconds * 1000.0
+        return elapsed_ms >= timeout_seconds * 1000.0
+
+    def _grind_penalty(self, gas, previous_frame, frame, elapsed, finished):
+        speed = float(frame.get("spd", 0.0))
+        previous_speed = float(previous_frame.get("spd", 0.0))
+        acceleration = (speed - previous_speed) / max(elapsed, 1e-6)
+        grinding = (
+            not finished
+            and gas >= self.grind_throttle_threshold
+            and speed < self.grind_speed_threshold
+            and acceleration < self.grind_min_acceleration
+        )
+        previous_grind_seconds = self._grind_seconds
+        self._grind_seconds = previous_grind_seconds + elapsed if grinding else 0.0
+        penalized_seconds = max(
+            0.0, self._grind_seconds - self.grind_grace_seconds
+        ) - max(0.0, previous_grind_seconds - self.grind_grace_seconds)
+        return self.grind_penalty_per_second * penalized_seconds
 
     @classmethod
     def _manual_respawn_key_is_down(cls):
