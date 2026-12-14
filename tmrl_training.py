@@ -24,7 +24,7 @@ from tmrl.util import partial
 
 
 # Must match TrackmaniaEnv.observation_space (checked when the worker starts).
-OBSERVATION_SIZE = 19
+OBSERVATION_SIZE = 21
 OBSERVATION_SPACE = spaces.Box(
     low=-1.0, high=1.0, shape=(OBSERVATION_SIZE,), dtype=np.float32
 )

@@ -157,6 +157,23 @@ class TrackmaniaEnv(gym.Env):
         self.reward_gate_early_window_seconds = reward_gate_early_window_seconds
         self.initial_gate_timeout_seconds = initial_gate_timeout_seconds
         self.reward_gate_progress_per_meter = reward_gate_progress_per_meter
+        # After the first gate, respawn if no new gate or checkpoint is reached
+        # within this many seconds of race time (stops wall-hugging episodes).
+        self.gate_progress_timeout_seconds = gate_progress_timeout_seconds
+        # "Grinding": throttle held, car slow, and not speeding up (e.g. scraping
+        # along a wall). Penalized per second after a short grace period.
+        self.grind_speed_threshold = grind_speed_threshold
+        self.grind_throttle_threshold = grind_throttle_threshold
+        self.grind_min_acceleration = grind_min_acceleration
+        self.grind_grace_seconds = grind_grace_seconds
+        self.grind_penalty_per_second = grind_penalty_per_second
+
+        if gate_progress_timeout_seconds <= 0:
+            raise ValueError("gate_progress_timeout_seconds must be greater than zero")
+        if grind_speed_threshold < 0 or grind_grace_seconds < 0:
+            raise ValueError("grind speed threshold and grace period must not be negative")
+        if grind_penalty_per_second < 0:
+            raise ValueError("grind_penalty_per_second must not be negative")
 
         if checkpoint_speed_bonus < 0:
             raise ValueError("checkpoint_speed_bonus must not be negative")
