@@ -81,13 +81,13 @@ class TrackmaniaEnv(gym.Env):
         reward_gate_early_bonus=0.5,
         reward_gate_early_window_seconds=60.0,
         initial_gate_timeout_seconds=15.0,
-        gate_progress_timeout_seconds=10.0,
-        grind_speed_threshold=10.0,
+        gate_progress_timeout_seconds=15.0,
+        grind_speed_threshold=5.0,
         grind_throttle_threshold=0.5,
         grind_min_acceleration=2.0,
         grind_grace_seconds=0.5,
         grind_penalty_per_second=1.0,
-        reward_gate_progress_per_meter=0.02,
+        reward_gate_progress_per_meter=0.005,
     ):
         super().__init__()
 
@@ -408,6 +408,8 @@ class TrackmaniaEnv(gym.Env):
             self._wall_cooldown = self.wall_cooldown_seconds
             if self.respawn_on_wall and not kill_box_triggered:
                 self.controller.respawn()
+                if self.terminate_on_wall:
+                    wall_impact_penalty += self.respawn_penalty
                 self._stationary_seconds = 0.0
                 self._backward_seconds = 0.0
                 self._restart_gate_attempt(frame)
