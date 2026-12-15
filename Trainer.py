@@ -161,9 +161,80 @@ def train_update(
     }
 
 
+def load_demonstration(path, observation_size, action_size):
+    """Load and validate recorded observation/action pairs."""
+    with np.load(path, allow_pickle=False) as data:
+        observations = np.asarray(data["observations"], dtype=np.float32)
+        actions = np.asarray(data["actions"], dtype=np.float32)
+
+    if observations.ndim != 2 or observations.shape[1] != observation_size:
+        raise ValueError(
+            f"Demonstration observations must have shape (N, {observation_size}); "
+            f"got {observations.shape}"
+        )
+    if actions.ndim != 2 or actions.shape[1] != action_size:
+        raise ValueError(
+            f"Demonstration actions must have shape (N, {action_size}); "
+            f"got {actions.shape}"
+        )
+    if observations.shape[0] == 0 or observations.shape[0] != actions.shape[0]:
+        raise ValueError("Demonstration must contain matching, non-empty arrays.")
+    if not np.isfinite(observations).all() or not np.isfinite(actions).all():
+        raise ValueError("Demonstration contains non-finite values.")
+    if np.any(actions[:, 0] < -1.0) or np.any(actions[:, 0] > 1.0):
+        raise ValueError("Demonstration steering values must be in [-1, 1].")
+    if np.any(actions[:, 1] < 0.0) or np.any(actions[:, 1] > 1.0):
+        raise ValueError("Demonstration throttle values must be in [0, 1].")
+    return observations, actions
+
+
+def pretrain_from_demonstration(
+    agent,
+    optimizer,
+    observations,
+    actions,
+    *,
+    epochs,
+    minibatch_size,
+    device,
+):
+    """Warm-start the policy by matching its actions to recorded controls."""
+    if epochs <= 0 or minibatch_size <= 0:
+        raise ValueError("epochs and minibatch_size must be positive")
+
+    observations = torch.as_tensor(
+        observations, dtype=torch.float32, device=device
+    )
+    actions = torch.as_tensor(actions, dtype=torch.float32, device=device)
+    sample_count = observations.shape[0]
+    batch_size = min(minibatch_size, sample_count)
+    losses = []
+    agent.train()
+
+    for _ in range(epochs):
+        indices = torch.randperm(sample_count, device=device)
+        for start in range(0, sample_count, batch_size):
+            batch_indices = indices[start : start + batch_size]
+            distribution, _ = agent(observations[batch_indices])
+            predicted_actions = torch.stack(
+                (
+                    torch.tanh(distribution.loc[..., 0]),
+                    torch.sigmoid(distribution.loc[..., 1]),
+                ),
+                dim=-1,
+            )
+            loss = (predicted_actions - actions[batch_indices]).square().mean()
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            losses.append(float(loss.detach().item()))
+
+    return float(np.mean(losses))
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Train Trackmania with PPO.")
-    parser.add_argument("--updates", type=int, default=1000)
+    parser.add_argument("--updates", type=int, default=2000)
     parser.add_argument("--rollout-steps", type=int, default=2048)
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--minibatch-size", type=int, default=64)
@@ -181,6 +252,17 @@ def parse_args():
         help="Start fresh instead of resuming an existing checkpoint.",
     )
     parser.add_argument(
+        "--demonstration",
+        type=Path,
+        help="recorded .npz demonstration used to warm-start PPO",
+    )
+    parser.add_argument(
+        "--pretrain-epochs",
+        type=int,
+        default=10,
+        help="behavior-cloning epochs when --demonstration is supplied",
+    )
+    parser.add_argument(
         "--checkpoint",
         type=Path,
         default=Path(__file__).resolve().parent
@@ -192,8 +274,15 @@ def parse_args():
 
 def main():
     args = parse_args()
-    if args.updates <= 0 or args.rollout_steps <= 0 or args.epochs <= 0:
-        raise ValueError("updates, rollout-steps, and epochs must be positive")
+    if (
+        args.updates <= 0
+        or args.rollout_steps <= 0
+        or args.epochs <= 0
+        or args.pretrain_epochs <= 0
+    ):
+        raise ValueError(
+            "updates, rollout-steps, epochs, and pretrain-epochs must be positive"
+        )
     if args.minibatch_size <= 0:
         raise ValueError("minibatch-size must be positive")
 
@@ -214,6 +303,37 @@ def main():
         total_steps = 0
         start_update = 1
         args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
+
+        if (
+            args.demonstration is not None
+            and args.checkpoint.exists()
+            and not args.no_resume
+        ):
+            raise ValueError(
+                "A demonstration warm-start cannot be combined with automatic "
+                "checkpoint resume; pass --no-resume or choose a new --checkpoint."
+            )
+
+        if args.demonstration is not None:
+            demo_observations, demo_actions = load_demonstration(
+                args.demonstration,
+                env.observation_space.shape[0],
+                env.action_space.shape[0],
+            )
+            demo_loss = pretrain_from_demonstration(
+                agent,
+                optimizer,
+                demo_observations,
+                demo_actions,
+                epochs=args.pretrain_epochs,
+                minibatch_size=args.minibatch_size,
+                device=device,
+            )
+            print(
+                f"Behavior-cloned from {len(demo_observations)} samples "
+                f"for {args.pretrain_epochs} epochs "
+                f"(action_loss={demo_loss:.4f})"
+            )
 
         if args.checkpoint.exists() and not args.no_resume:
             with torch.serialization.safe_globals([WindowsPath]):

@@ -1,7 +1,9 @@
 import io
+import tempfile
 import unittest
 import time
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -10,7 +12,12 @@ import torch
 from Agent import TrackmaniaAgent
 from Env import TrackmaniaEnv
 from RolloutWorker import RolloutWorker
-from Trainer import compute_gae, restore_checkpoint
+from Trainer import (
+    compute_gae,
+    load_demonstration,
+    pretrain_from_demonstration,
+    restore_checkpoint,
+)
 
 
 class MockEnv:
@@ -53,6 +60,43 @@ class MockAgent:
 
 
 class TrainingTests(unittest.TestCase):
+    def test_load_demonstration_validates_expected_shapes_and_controls(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "demo.npz"
+            np.savez(
+                path,
+                observations=np.zeros((2, 21), dtype=np.float32),
+                actions=np.asarray([[0.5, 1.0], [-0.5, 0.25]], dtype=np.float32),
+            )
+
+            observations, actions = load_demonstration(path, 21, 2)
+
+        self.assertEqual(observations.shape, (2, 21))
+        self.assertEqual(actions.shape, (2, 2))
+
+    def test_pretraining_updates_policy_from_demonstrated_controls(self):
+        agent = TrackmaniaAgent(observation_size=21, action_size=2)
+        optimizer = torch.optim.Adam(agent.parameters(), lr=1e-2)
+        observations = np.zeros((4, 21), dtype=np.float32)
+        actions = np.asarray(
+            [[0.8, 0.9], [0.8, 0.9], [-0.8, 0.1], [-0.8, 0.1]],
+            dtype=np.float32,
+        )
+        original_policy = agent.policy_mean.weight.detach().clone()
+
+        loss = pretrain_from_demonstration(
+            agent,
+            optimizer,
+            observations,
+            actions,
+            epochs=2,
+            minibatch_size=4,
+            device=torch.device("cpu"),
+        )
+
+        self.assertTrue(np.isfinite(loss))
+        self.assertFalse(torch.equal(original_policy, agent.policy_mean.weight))
+
     def test_reward_gate_detects_plane_crossing_within_x_bounds(self):
         gate_z = TrackmaniaEnv.reward_gate_z
         previous = {"pos.x": 1200.0, "pos.z": gate_z - 10.0}
@@ -142,7 +186,39 @@ class TrainingTests(unittest.TestCase):
             ((631.0, 1583.0), (610.0, 1586.0)),
             ((698.0, 1508.0), (670.0, 1504.0)),
         )
-        self.assertEqual(TrackmaniaEnv.additional_reward_gates[-7:], expected_gates)
+        self.assertEqual(
+            TrackmaniaEnv.additional_reward_gates[-10:-3], expected_gates
+        )
+
+        for gate in expected_gates:
+            with self.subTest(gate=gate):
+                start = np.asarray(gate[0], dtype=np.float64)
+                end = np.asarray(gate[1], dtype=np.float64)
+                midpoint = (start + end) / 2.0
+                normal = np.array((end[1] - start[1], start[0] - end[0]))
+                normal /= np.linalg.norm(normal)
+                previous = {
+                    "pos.x": midpoint[0] - normal[0],
+                    "pos.z": midpoint[1] - normal[1],
+                }
+                current = {
+                    "pos.x": midpoint[0] + normal[0],
+                    "pos.z": midpoint[1] + normal[1],
+                }
+
+                self.assertTrue(
+                    TrackmaniaEnv._crosses_reward_gate_segment(
+                        previous, current, gate
+                    )
+                )
+
+    def test_latest_additional_reward_gates_match_coordinates_and_cross(self):
+        expected_gates = (
+            ((805.0, 1503.0), (829.0, 1506.0)),
+            ((747.0, 1786.0), (745.0, 1765.0)),
+            ((827.0, 1597.0), (844.0, 1583.0)),
+        )
+        self.assertEqual(TrackmaniaEnv.additional_reward_gates[-3:], expected_gates)
 
         for gate in expected_gates:
             with self.subTest(gate=gate):
@@ -558,6 +634,37 @@ class TrainingTests(unittest.TestCase):
                 outside_x_previous, outside_x_current, kill_box
             )
         )
+
+    def test_new_kill_boxes_cover_requested_x_and_z_ranges(self):
+        cases = (
+            (
+                TrackmaniaEnv.kill_box_regions[3],
+                {"pos.x": 800.0, "pos.z": 1500.0},
+                {"pos.x": 802.0, "pos.z": 1500.0},
+                {"pos.x": 800.0, "pos.z": 1533.0},
+                {"pos.x": 802.0, "pos.z": 1533.0},
+            ),
+            (
+                TrackmaniaEnv.kill_box_regions[4],
+                {"pos.x": 828.0, "pos.z": 1500.0},
+                {"pos.x": 830.0, "pos.z": 1500.0},
+                {"pos.x": 828.0, "pos.z": 1535.0},
+                {"pos.x": 830.0, "pos.z": 1535.0},
+            ),
+        )
+
+        for region, previous, current, outside_previous, outside_current in cases:
+            with self.subTest(region=region):
+                self.assertTrue(
+                    TrackmaniaEnv._enters_kill_box(
+                        previous, current, region
+                    )
+                )
+                self.assertFalse(
+                    TrackmaniaEnv._enters_kill_box(
+                        outside_previous, outside_current, region
+                    )
+                )
 
     def test_zero_speed_penalty_waits_for_stuck_grace_period(self):
         with patch("Env.TelemetryClient"), patch("Env.VirtualController"):
