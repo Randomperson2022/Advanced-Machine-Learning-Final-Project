@@ -767,7 +767,12 @@ class TrainingTests(unittest.TestCase):
                 np.array([0.0, 1.0], dtype=np.float32)
             )
 
-        self.assertAlmostEqual(info["reward_gate_progress"], 0.2, places=5)
+        # 10 m closer to the gate at reward_gate_progress_per_meter.
+        self.assertAlmostEqual(
+            info["reward_gate_progress"],
+            10.0 * env.reward_gate_progress_per_meter,
+            places=5,
+        )
         self.assertGreater(reward, 0.0)
 
     def test_reset_uses_b_respawn_after_episode_end(self):
