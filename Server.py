@@ -7,18 +7,6 @@ from collections import deque
 import numpy as np
 import vgamepad as vg
 
-# Reads telemetry from the signed "Data Sender" Openplanet plugin
-# (openplanet.dev plugin 731), which serves newline-delimited JSON on
-# 127.0.0.1:28765. Sources used:
-#   vehicle_state   pose, velocity, acceleration, inputs, engine/turbo/reactor,
-#                   contact, water and per-wheel slip/surface/suspension
-#                   (needs the VehicleState plugin, which ships with Openplanet)
-#   player_cp_info  checkpoints passed, CP times, race time, respawns, finish
-#   race_data       map, CP count, CPs to finish, laps
-#                   (these two need the MLHook and MLFeedRaceData plugins)
-# Unlike the tmrl gym environment, this has no reward function, no episodes and
-# never resets the car: it only reports what the game sends.
-
 HOST = "127.0.0.1"
 PORT = 28765
 SOURCES = ["vehicle_state", "player_cp_info", "race_data"]
@@ -36,9 +24,8 @@ relevant_data = [
     "cp.localPlayer.startTime", "cp.localPlayer.isSpawned",
     "spawnCount", "cp.cpsToFinish",
 ]
-# Data Sender's defaults only broadcast every 100 ms and cap messages at 120/s,
-# which silently drops most frames. These commands make it send every frame.
-# They change the plugin's saved settings, so they persist across restarts.
+
+# Make Data Sender broadcast data every frame.
 SETUP_COMMANDS = [
     {"type": "start"},
     {"type": "client.set_service_status_telemetry", "enabled": False},
@@ -51,8 +38,8 @@ SETUP_COMMANDS = [
     {"type": "subscribe", "sources": SOURCES},
 ]
 
-# Lists of numbers that are NOT xyz vectors (they grow with checkpoints/laps);
-# they are kept as lists under frame["lists"] instead of being flattened.
+# Lists of numbers that are NOT xyz vectors (they grow with checkpoints/laps)
+# they are kept as lists under frame["lists"] instead of being flattened
 VARIABLE_LISTS = {"cpTimes", "bestRaceTimes", "bestLapTimes", "timeLostToRespawnByCp",
                   "nbRespawnsByCp", "respawnTimes", "raceProgressionHistory"}
 
@@ -82,8 +69,7 @@ def _is_number(v):
 
 
 def flatten(obj, prefix, out, lists):
-    """Turn nested JSON into {"a.b.c": float}. Bools become 0/1, [x, y, z]
-    becomes a.x/a.y/a.z, strings are dropped, variable-length lists go to `lists`."""
+    """Turn nested JSON into {"a.b.c": float}. Bools become 0/1, [x, y, z] becomes a.x/a.y/a.z"""
     if isinstance(obj, bool) or _is_number(obj):
         out[prefix] = float(obj)
     elif isinstance(obj, dict):
@@ -99,14 +85,7 @@ def flatten(obj, prefix, out, lists):
 
 
 class TelemetryClient:
-    """Receives every Data Sender frame on a background thread.
-
-    One frame is produced per vehicle_state sample (every game frame). Each
-    frame is a flat dict of floats: the vehicle_state fields, plus the newest
-    player_cp_info fields (prefixed "cp.") and race_data fields ("race.").
-    Frames also carry "seq" (Data Sender's sample counter), "t" (ms) and
-    "lists" (CP times etc.). Reconnects automatically if the game restarts.
-    """
+    """Receives every Data Sender frame on a background thread."""
 
     def __init__(self, host=HOST, port=PORT, buffer_size=10_000):
         self.host = host
@@ -129,8 +108,6 @@ class TelemetryClient:
     # ------------------------------------------------------------- public API
 
     def wait_until_ready(self, timeout=30.0, extras_grace=2.0):
-        """Block until the car is being reported, give checkpoint/race data
-        `extras_grace` seconds to show up, then fix `fields` and return it."""
         with self._cond:
             ok = self._cond.wait_for(
                 lambda: self._latest is not None and self._latest.get("available") == 1.0,
@@ -138,15 +115,13 @@ class TelemetryClient:
             if not ok:
                 hint = f" Last error from plugin: {self.errors[-1]}" if self.errors else ""
                 raise TimeoutError(
-                    f"No vehicle data from Data Sender on {self.host}:{self.port}. Is the "
-                    f"plugin loaded and are you driving on a map?{hint}")
+                    f"No vehicle data from Data Sender on {self.host}:{self.port}")
             self._cond.wait_for(lambda: self._cp and self._race, extras_grace)
             self.fields = sorted(k for k in self._latest if k != "lists")
         return self.fields
 
     def get_latest(self, timeout=10.0):
-        """Return the newest frame, waiting until one arrives that this method
-        has not returned before (so two calls never return the same frame)."""
+        """Return the newest frame"""
         with self._cond:
             if not self._cond.wait_for(lambda: self._seq > self._returned_seq, timeout):
                 raise TimeoutError("No new telemetry frame received.")
@@ -154,14 +129,14 @@ class TelemetryClient:
             return self._latest
 
     def get_new_frames(self):
-        """Return (and clear) every frame received since the last call, oldest first."""
+        """Return (and clear) every frame received since the last call"""
         with self._cond:
             frames = list(self._frames)
             self._frames.clear()
         return frames
 
     def to_array(self, frame, fields=None):
-        """Flatten a frame into a float32 vector in `fields` order (missing = 0)."""
+        """Flatten a frame into a float32 vector"""
         return np.array([frame.get(f, 0.0) for f in (fields or self.fields)], dtype=np.float32)
 
     def close(self):
@@ -280,7 +255,7 @@ class VirtualController:
         self.pad.update()
 
     def press(self, name, hold=0.1):
-        """Tap a button by name (e.g. "A", "B", "START") for `hold` seconds."""
+        """Tap a button by name ("A", "B", "START") for `hold` seconds."""
         button = self.BUTTONS[name.upper()]
         self.pad.press_button(button=button)
         self.pad.update()
@@ -302,10 +277,6 @@ class VirtualController:
         self.release_all()
         del self.pad
 
-
-
-
-# A readable subset for the console; every field is still received.
 SHOWN = ["cp.localPlayer.currentRaceTime", "spd", "pos.x", "pos.y", "pos.z", "steer",
          "throttle", "gear", "groundContact", "cp.localPlayer.cpCount", "finished", ]
 
